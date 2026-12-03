@@ -304,11 +304,35 @@ def _predict(model_pack: dict, features: dict) -> tuple[int, float]:
     return pred, float(proba[1])
 
 
+def _validated_spread(req: dict) -> tuple[float, str]:
+    """Spread as reported by the EA (``SymbolInfoInteger(SYMBOL_SPREAD)``, points).
+
+    Stage 1 correction - no silent default: a missing, non-numeric, boolean,
+    negative or non-finite value returns a HOLD reason. A reported 0 is a real
+    value and is passed through unchanged (nothing is substituted). Spread
+    limits stay where they were (EA ``InpMaxSpread``); this only validates.
+    """
+    if "spread" not in req or req["spread"] is None:
+        return 0.0, "Missing spread"
+    v = req["spread"]
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return 0.0, f"Invalid spread: {v!r}"
+    v = float(v)
+    if not np.isfinite(v):
+        return 0.0, f"Non-finite spread: {v}"
+    if v < 0:
+        return 0.0, f"Negative spread: {v:g}"
+    return v, ""
+
+
 def decision_threshold(config: dict, pack: dict | None) -> float:
-    """Validation-picked threshold stored in the model pack (trainer >= v1.1),
-    else ``models.min_confidence`` from config."""
+    """The server's confidence threshold: ``models.min_confidence``.
+
+    Stage 1 correction: the configured value is authoritative. A pack's own
+    ``threshold`` is consulted ONLY if ``models.use_model_threshold`` is
+    explicitly true (config ships false; a missing key also means false)."""
     mconf = config["models"]
-    if pack is not None and mconf.get("use_model_threshold", True):
+    if pack is not None and mconf.get("use_model_threshold", False) is True:
         t = pack.get("threshold")
         if isinstance(t, (int, float)) and 0.0 < float(t) < 1.0:
             return float(t)
@@ -418,6 +442,9 @@ class Orchestrator:
         reason = check_windows(frames, n, broker_ts)
         if reason:
             return empty, None, reason
+        spread, reason = _validated_spread(req)
+        if reason:
+            return empty, None, reason
 
         # Decision moment = close of the newest closed 1m bar, exactly as in
         # training (the collector decides AT the bar close). Using the raw
@@ -431,7 +458,7 @@ class Orchestrator:
             data_1h=frames["H1"].to_dict("records"),
             data_15m=frames["M15"].to_dict("records"),
             data_1m=frames["M1"].to_dict("records"),
-            spread=float(req.get("spread", 0.0) or 0.0),
+            spread=spread,                       # validated above - never defaulted
             timestamp=self._utc_timestamp({**req, "timestamp": decision_ts}),
         )
         try:

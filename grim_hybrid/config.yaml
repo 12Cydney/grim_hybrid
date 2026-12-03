@@ -200,8 +200,9 @@ models:
   fallback_file: "fallback_model.pkl"
   # The SERVER is the only confidence authority (Stage 1). The EA no longer
   # applies its own confidence gate; it acts on the server's action only.
-  min_confidence: 0.65             # used when a model pack has no validation-picked threshold
-  use_model_threshold: true        # prefer the threshold the trainer chose on its validation split
+  min_confidence: 0.65             # THE live confidence threshold (server-side, authoritative)
+  use_model_threshold: false       # Stage 1 correction: min_confidence above is authoritative;
+                                   # model-pack thresholds (picked from ~80 validation rows) never override it
   # Stage 1 fail-closed policy:
   #  - a model trades only if its pack carries validation.status == "VALIDATED"
   #    (no current trainer writes this, so every existing pack HOLDs);

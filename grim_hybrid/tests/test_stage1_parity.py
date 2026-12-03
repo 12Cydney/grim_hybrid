@@ -1,6 +1,15 @@
 """
 Stage 1 - train/live parity.
 
+SCOPE OF EVIDENCE - read before citing these results:
+  These tests prove CODE-PATH parity on SYNTHETIC data only: given the same
+  bars, the collector and the live server compute the same gate outcome and
+  the same feature vector. The data is a seeded random walk, not market data,
+  and the "EA" is a Python emulator of the MQL5 request code, not the compiled
+  EA running in MT5. They say nothing about real-market correctness, real
+  broker feeds (gaps, tick timing, DST clock offsets), the profitability of
+  any setup, or the quality of any model. Do not describe them as such.
+
 The SAME broker-clock history is fed to
   * the collector:   collector.collect_training_data.evaluate_at(...)
   * the live server: Orchestrator.prepare_setup(<EA request>)

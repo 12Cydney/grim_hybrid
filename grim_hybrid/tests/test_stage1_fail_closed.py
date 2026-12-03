@@ -96,7 +96,7 @@ def test_validated_symbol_model_trades(config, tmp_path, eligible_req):
     o = make_orch(config, tmp_path, symbol_pack=pack(0.9, threshold=0.6))
     r = o.handle_price_data(eligible_req)
     assert r["action"] in ("BUY", "SELL") and r["method"] == "ML"
-    assert r["decision_threshold"] == 0.6
+    assert r["decision_threshold"] == config["models"]["min_confidence"] == 0.65   # not the pack's 0.6
 
 
 # ---------------------------------------------------------------- missing / unvalidated models
@@ -261,14 +261,93 @@ def test_valid_setup_without_usable_sl_tp_holds(config, tmp_path, capsys, eligib
 
 # ---------------------------------------------------------------- threshold authority
 def test_server_threshold_is_the_authority(config, tmp_path, eligible_req):
-    hold = make_orch(config, tmp_path, symbol_pack=pack(0.75, threshold=0.80)).handle_price_data(eligible_req)
-    assert hold["action"] == "HOLD" and "below 80%" in hold["hold_reason"] and hold["decision_threshold"] == 0.80
-    go = make_orch(config, tmp_path, symbol_pack=pack(0.85, threshold=0.80)).handle_price_data(eligible_req)
-    assert go["action"] in ("BUY", "SELL")
-    cfg_only = make_orch(config, tmp_path, symbol_pack=pack(0.70, threshold=0.60),
-                         use_model_threshold=False).handle_price_data(eligible_req)
-    assert cfg_only["decision_threshold"] == config["models"]["min_confidence"] == 0.65
-    assert cfg_only["action"] in ("BUY", "SELL")
+    """Stage 1 correction: config models.min_confidence (0.65) decides; a pack's
+    own threshold never overrides it, whether stricter or looser."""
+    assert config["models"]["use_model_threshold"] is False
+    thr = config["models"]["min_confidence"]
+    assert thr == 0.65
+    # pack says 0.80 (stricter) - 0.75 still trades because the server threshold is 0.65
+    looser_server = make_orch(config, tmp_path, symbol_pack=pack(0.75, threshold=0.80)).handle_price_data(eligible_req)
+    assert looser_server["action"] in ("BUY", "SELL") and looser_server["decision_threshold"] == thr
+    # pack says 0.50 (looser) - 0.60 still HOLDs because the server threshold is 0.65
+    stricter_server = make_orch(config, tmp_path, symbol_pack=pack(0.60, threshold=0.50)).handle_price_data(eligible_req)
+    assert stricter_server["action"] == "HOLD" and stricter_server["decision_threshold"] == thr
+    assert "below 65%" in stricter_server["hold_reason"]
+    # boundary: exactly the threshold trades
+    at = make_orch(config, tmp_path, symbol_pack=pack(0.65, threshold=0.99)).handle_price_data(eligible_req)
+    assert at["action"] in ("BUY", "SELL")
+    # pack with no threshold at all - same authority
+    p = pack(0.70); p.pop("threshold")
+    assert make_orch(config, tmp_path, symbol_pack=p).handle_price_data(eligible_req)["decision_threshold"] == thr
+
+
+def test_pack_threshold_cannot_unlock_an_unvalidated_pack(config, tmp_path, capsys, eligible_req):
+    o = make_orch(config, tmp_path, symbol_pack=pack(0.99, validated=False, threshold=0.01))
+    assert_logged_hold(o.handle_price_data(eligible_req), tmp_path, capsys, r"not validated")
+
+
+# ---------------------------------------------------------------- spread (no silent default)
+@pytest.mark.parametrize("mutate,pattern", [
+    (lambda r: {k: v for k, v in r.items() if k != "spread"}, r"^Missing spread$"),
+    (lambda r: {**r, "spread": None}, r"^Missing spread$"),
+    (lambda r: {**r, "spread": -1}, r"^Negative spread: -1$"),
+    (lambda r: {**r, "spread": -0.5}, r"^Negative spread: -0\.5$"),
+    (lambda r: {**r, "spread": float("nan")}, r"^Non-finite spread: nan$"),
+    (lambda r: {**r, "spread": float("inf")}, r"^Non-finite spread: inf$"),
+    (lambda r: {**r, "spread": float("-inf")}, r"^Non-finite spread: -inf$"),
+    (lambda r: {**r, "spread": "20"}, r"^Invalid spread: '20'$"),
+    (lambda r: {**r, "spread": True}, r"^Invalid spread: True$"),
+    (lambda r: {**r, "spread": [20]}, r"^Invalid spread: \[20\]$"),
+], ids=["missing", "null", "negative_int", "negative_float", "nan", "inf", "neg_inf",
+        "string", "bool", "list"])
+def test_bad_spread_holds(config, tmp_path, capsys, eligible_req, mutate, pattern):
+    o = make_orch(config, tmp_path, symbol_pack=pack(0.99))
+    r = o.handle_price_data(mutate(eligible_req))
+    assert r["method"] == "ENGINE"
+    assert_logged_hold(r, tmp_path, capsys, pattern)
+
+
+def test_bad_spread_on_the_wire_holds(config, tmp_path, eligible_req):
+    """JSON tokens NaN / Infinity (accepted by json.loads) must also HOLD."""
+    import json
+    o = make_orch(config, tmp_path, symbol_pack=pack(0.99))
+    for token, pattern in (("NaN", "Non-finite"), ("Infinity", "Non-finite"), ("-3", "Negative")):
+        wire = json.dumps({**eligible_req, "spread": 0}).replace('"spread": 0', f'"spread": {token}')
+        r = o.handle_price_data(json.loads(wire))
+        assert r["action"] == "HOLD" and r["hold_reason"].startswith(pattern), r["hold_reason"]
+
+
+def test_zero_spread_is_a_reported_value_not_a_default(config, tmp_path, eligible_req, monkeypatch):
+    """0 is accepted only when the EA actually sends 0; it is passed through
+    unchanged, and the same request without the key HOLDs."""
+    o = make_orch(config, tmp_path, symbol_pack=pack(0.99))
+    seen = {}
+    real = o.engine.analyze
+
+    def spy(md):
+        seen["spread"] = md.spread
+        return real(md)
+    monkeypatch.setattr(o.engine, "analyze", spy)
+    for v in (0, 0.0):
+        r = o.handle_price_data({**eligible_req, "spread": v})
+        assert r["action"] in ("BUY", "SELL") and seen["spread"] == 0.0
+    r = o.handle_price_data({**eligible_req, "spread": 37})
+    assert r["action"] in ("BUY", "SELL") and seen["spread"] == 37.0     # passed through as sent
+    seen.clear()
+    r = o.handle_price_data({k: v for k, v in eligible_req.items() if k != "spread"})
+    assert r["hold_reason"] == "Missing spread" and "spread" not in seen  # engine never ran
+
+
+def test_no_silent_spread_default_in_server_source():
+    src = (ROOT / "server" / "silver_bullet_server.py").read_text()
+    assert 'req.get("spread", 0.0)' not in src and "or 0.0)" not in src
+
+
+def test_ea_spread_limit_unchanged():
+    src = (ROOT / "mt5" / "GrimHybridEA_ZMQ.mq5").read_text()
+    assert re.search(r"input int\s+InpMaxSpread\s*=\s*300;", src)
+    assert "if(spread > InpMaxSpread) { UpdatePanel(); return; }" in src
+    assert '"\\"spread\\":" + IntegerToString((int)SymbolInfoInteger(g_symbol, SYMBOL_SPREAD))' in src
 
 
 def test_ea_has_no_independent_confidence_gate():

@@ -139,6 +139,7 @@ def test_tcp_server_ping_and_analyze(synthetic_market):
         req = {
             "type": "PRICE_DATA_MTF",
             "symbol": synthetic_market["symbol"],
+            "spread": 20,
             "data_1h":  synthetic_market["df_1h"].to_dict("records"),
             "data_15m": synthetic_market["df_15m"].to_dict("records"),
             "data_1m":  synthetic_market["df_1m"].to_dict("records"),

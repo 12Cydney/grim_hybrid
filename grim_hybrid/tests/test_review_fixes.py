@@ -248,9 +248,18 @@ def test_trainer_threshold_from_validation_and_server_uses_it(tmp_path, config):
     assert 0.5 <= metrics["threshold"] <= 0.95 and metrics["val_samples"] > 0
     _save(model, sc, metrics, list("abcd"), tmp_path, "t_model.pkl")
     pack = joblib.load(tmp_path / "t_model.pkl")
-    assert decision_threshold(config, pack) == metrics["threshold"]
+    assert pack["threshold"] == metrics["threshold"]           # trainer still stores it
+    # Stage 1 correction: server config is authoritative - the pack threshold is ignored
+    assert config["models"]["use_model_threshold"] is False
+    assert decision_threshold(config, pack) == config["models"]["min_confidence"]
     assert decision_threshold(config, {"model": 1}) == config["models"]["min_confidence"]
     assert decision_threshold(config, None) == config["models"]["min_confidence"]
+    # only an explicit opt-in would let a pack override it
+    import copy
+    opt_in = copy.deepcopy(config); opt_in["models"]["use_model_threshold"] = True
+    assert decision_threshold(opt_in, pack) == metrics["threshold"]
+    no_key = copy.deepcopy(config); no_key["models"].pop("use_model_threshold")
+    assert decision_threshold(no_key, pack) == config["models"]["min_confidence"]
 
 
 def test_trainer_has_no_deprecated_label_encoder_flag():
@@ -281,7 +290,7 @@ def test_every_decision_is_persisted(config, tmp_path, synthetic_market):
     status = json.loads((tmp_path / "model_status.json").read_text())
     assert status["models_expected"] == len(config["symbols"]) + 1
     m = synthetic_market
-    req = {"symbol": "XAUUSD", "data_1h": m["df_1h"].to_dict("records"),
+    req = {"symbol": "XAUUSD", "spread": 20, "data_1h": m["df_1h"].to_dict("records"),
            "data_15m": m["df_15m"].to_dict("records"), "data_1m": m["df_1m"].to_dict("records")}
     r1 = orch.handle_price_data(req)
     orch.handle_price_data(req)
@@ -347,7 +356,7 @@ def test_guardrails_veto_live_signal_and_survive_restart(config, tmp_path, synth
     req = None
     for end in range(len(m["df_1m"]), 6000, -15):
         t_end = float(m["df_1m"]["time"].iloc[end - 1]) + 60
-        cand = {"symbol": "XAUUSD", "timestamp": t_end,
+        cand = {"symbol": "XAUUSD", "timestamp": t_end, "spread": 20,
                 "data_1h": m["df_1h"][m["df_1h"]["time"] + 3600 <= t_end].to_dict("records"),
                 "data_15m": m["df_15m"][m["df_15m"]["time"] + 900 <= t_end].to_dict("records"),
                 "data_1m": m["df_1m"].iloc[:end].to_dict("records")}
