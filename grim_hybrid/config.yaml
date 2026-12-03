@@ -120,6 +120,18 @@ broker_clock:
   fixed_offset_hours: 0    # used only when mode = fixed (e.g. 2 for a GMT+2-all-year broker)
 
 # ---------------------------------------------------------------------
+# Canonical history windows (Stage 1 train/live parity)
+# Number of CLOSED bars the engine sees per timeframe. The EA sends exactly
+# these (GetOHLCArray(..., 100)); the collector slices exactly these; the
+# server HOLDs on a shorter, unsorted, duplicated or stale window.
+# Changing any value => re-collect + retrain (ATR ratio and 1m MSS depend on it).
+# ---------------------------------------------------------------------
+history:
+  bars_h1: 100
+  bars_m15: 100
+  bars_m1: 100
+
+# ---------------------------------------------------------------------
 # Direction inference filters
 # ---------------------------------------------------------------------
 direction:
@@ -186,10 +198,17 @@ risk:
 models:
   base_dir: "models"
   fallback_file: "fallback_model.pkl"
+  # The SERVER is the only confidence authority (Stage 1). The EA no longer
+  # applies its own confidence gate; it acts on the server's action only.
   min_confidence: 0.65             # used when a model pack has no validation-picked threshold
   use_model_threshold: true        # prefer the threshold the trainer chose on its validation split
-  auto_fallback_to_global: true    # if per-symbol confidence low, try global
-  low_confidence_threshold: 0.55
+  # Stage 1 fail-closed policy:
+  #  - a model trades only if its pack carries validation.status == "VALIDATED"
+  #    (no current trainer writes this, so every existing pack HOLDs);
+  #  - no max-raw-confidence switching between models (removed);
+  #  - the global fallback is used only for symbols WITHOUT their own model,
+  #    only when this flag is true, and only if it is itself VALIDATED.
+  allow_fallback_trading: false
 
 # ---------------------------------------------------------------------
 # Data / paths

@@ -270,7 +270,8 @@ Keep this window open. In production, put it behind `nssm` (Windows) or
      - `InpServerIP` = `127.0.0.1` (or your Python-server IP)
      - `InpServerPort` = `5555`
      - `InpRiskPercent` = start with **0.5** or **1.0** for testing
-     - `InpMinConfidence` = `0.65` (default)
+     - (Stage 1: there is no EA confidence input any more - the server's
+       `config.yaml → models` threshold is the only confidence gate)
      - `InpUseServerSLTP` = `true` (recommended — uses engine's intelligent SL/TP)
      - `InpUseTrailingStop` = `false` initially
    - Click **OK**.
@@ -295,8 +296,14 @@ On the EA dashboard you should see:
 - **SL Type** / **TP Type** showing which logic won (LIQUIDITY / STRUCTURE / OB / ADR / …)
 - **Volatility** showing NORMAL / HIGH / LOW / EXTREME
 
-When action = BUY or SELL AND confidence ≥ InpMinConfidence AND no
-existing position → the EA fires an order.
+When the server's action = BUY or SELL (the server has already applied the
+confidence threshold) AND the spread is acceptable AND the entry cooldown has
+passed AND there is no existing position → the EA fires an order.
+
+**Stage 1 note:** the server only trades with a model pack that carries
+`validation.status == "VALIDATED"`. No current trainer writes that marker,
+so until the validation stage lands every decision is HOLD (`NO_MODEL`,
+reason "Model not validated ..."). This is intentional.
 
 ### Step 7 — Go live (whenever you're ready)
 
@@ -409,7 +416,7 @@ The MT5 dashboard has three sections:
 | TP Type | Where the TP is anchored: LIQUIDITY / PDH / PDL / RANGE / ADR / RR_FLOOR |
 | Volatility | LOW / NORMAL / HIGH / EXTREME |
 | SL Dist | Absolute SL distance in pips (legacy field) |
-| Method | ML / ML_FALLBACK / SCORE_ONLY / ENGINE |
+| Method | ML / ENGINE (setup or data gate) / NO_MODEL / FEATURE_ERROR / PREDICTION_ERROR. Every non-ML method is a HOLD with a reason; there is no score-only trading and no fallback switching (Stage 1) |
 | Reason | Why we're HOLDing (blank when we act) |
 
 ### TRADE INFO (when in a position)
@@ -494,8 +501,9 @@ mkdir models/backup_2026-01-20 && cp models/*.pkl models/backup_2026-01-20/
 
 ### The EA never opens a trade
 Order of things to check (most common first):
-1. **Confidence gate** — `InpMinConfidence` might be too high. Try
-   dropping to 0.55 to see if trades appear.
+1. **Model gate (Stage 1)** — the server HOLDs unless the symbol's model
+   pack is VALIDATED (see the server log / `Reason` field). Then check the
+   confidence threshold in `config.yaml → models` (the EA has no own gate).
 2. **Setup score gate** — server enforces `config.yaml → min_setup_score`.
    Try lowering it to 0.35.
 3. **Session** — server only sees kill-zones as `silver_bullet=true`.
@@ -568,14 +576,15 @@ account so open positions are tracked independently.
 
 **Q: How much does the AI actually contribute vs. the engine?**  
 The engine filters setups (score gate). The AI ranks the survivors.
-If the AI says "SL", the EA holds. If it says "TP" with confidence ≥
-`InpMinConfidence`, the EA fires. On synthetic data the AI is useless;
+If the AI says "SL", the server returns HOLD. If it says "TP" with
+confidence ≥ the server threshold (`config.yaml → models`), the server
+returns BUY/SELL and the EA fires (subject to its spread/cooldown/position checks). On synthetic data the AI is useless;
 on real data the AI is where your edge lives.
 
 **Q: I want to force a trade for testing.**  
 Two safe options:
-1. Temporarily lower `InpMinConfidence` to `0.01`.
-2. Or lower `min_setup_score` in `config.yaml` to `0.0` and lower
+1. (Removed in Stage 1 - the EA has no confidence input.)
+2. Lower `min_setup_score` in `config.yaml` to `0.0` and lower
    `models.min_confidence` to `0.0`. **Reset after testing.**
 
 ---

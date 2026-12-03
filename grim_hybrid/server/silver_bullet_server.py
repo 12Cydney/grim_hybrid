@@ -36,7 +36,12 @@ if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
 from strategy_engine import StrategyEngine, MarketData         # noqa: E402
-from strategy_engine.utils import load_config                  # noqa: E402
+from strategy_engine.engine import SetupResult                 # noqa: E402
+from strategy_engine.feature_builder import FEATURE_ORDER       # noqa: E402
+from strategy_engine.parity import (                           # noqa: E402
+    REQUEST_KEYS, check_windows, eligibility_reason, history_lengths,
+)
+from strategy_engine.utils import load_config, to_ohlc_df      # noqa: E402
 from risk.risk_engine import RiskEngine, AccountState, PositionBook   # noqa: E402
 from server.decision_log import DecisionLog                    # noqa: E402
 from strategy_engine.sessions import broker_to_utc, broker_offset_seconds   # noqa: E402
@@ -210,25 +215,93 @@ class ModelRegistry:
             return self.fallback, "Fallback (global)"
         return None, "None (no model)"
 
+    def select(self, symbol: str) -> tuple[dict | None, str, str]:
+        """Fail-closed model choice for a LIVE decision.
+
+        Returns ``(pack, model_type, hold_reason)``; ``pack is None`` => HOLD.
+          * a symbol that has its own model uses it only if it is VALIDATED
+            (no fall-through to the fallback - an unvalidated own model HOLDs);
+          * a symbol without its own model may use the global fallback only if
+            ``models.allow_fallback_trading`` is true AND the fallback is VALIDATED;
+          * no max-raw-confidence switching between models.
+        """
+        pack, model_type = self.resolve(symbol)
+        if pack is None:
+            return None, model_type, "No model available for symbol"
+        is_fallback = self.fallback is not None and pack is self.fallback
+        if is_fallback and not bool(self.config["models"].get("allow_fallback_trading", False)):
+            return None, model_type, "No symbol model; fallback trading disabled (models.allow_fallback_trading)"
+        if not is_validated(pack):
+            who = "Fallback model" if is_fallback else "Model"
+            return None, model_type, f"{who} not validated (pack has no validation.status == VALIDATED)"
+        return pack, model_type, ""
+
+
+def is_validated(pack: dict | None) -> bool:
+    """A pack may trade only with an explicit validation record.
+
+    Stage 1 defines the marker; the walk-forward validation stage is what will
+    write it. Nothing in the current trainer sets it, so every existing pack
+    is treated as unvalidated and HOLDs.
+    """
+    if not isinstance(pack, dict):
+        return False
+    v = pack.get("validation")
+    return isinstance(v, dict) and v.get("status") == "VALIDATED"
+
 
 # ---------------------------------------------------------------------
 # Prediction glue
 # ---------------------------------------------------------------------
+class ModelInputError(Exception):
+    """Live features cannot be given to the model exactly as it was trained."""
+
+    def __init__(self, message: str, missing: list[str] | None = None):
+        super().__init__(message)
+        self.missing = list(missing or [])
+
+
 def _predict(model_pack: dict, features: dict) -> tuple[int, float]:
-    """Vectorise ``features`` in the schema the model was trained on."""
+    """Vectorise ``features`` in the schema the model was trained on.
+
+    Fail-closed (Stage 1): no zero-fill, no guessing the schema.
+      * pack must carry its training ``features`` list, identical (names and
+        order) to the engine's ``FEATURE_ORDER``;
+      * every schema feature must be present and finite;
+      * the model must return a finite 2-class probability in [0, 1].
+    Raises ``ModelInputError`` for input problems, other exceptions for
+    model failures; the caller turns both into HOLD.
+    """
     model = model_pack["model"]
     scaler = model_pack["scaler"]
-    schema = model_pack.get("features", list(features.keys()))
-    vec = [features.get(f, 0.0) for f in schema]
+    schema = model_pack.get("features")
+    if not isinstance(schema, (list, tuple)) or not schema:
+        raise ModelInputError("Model pack has no feature schema")
+    schema = list(schema)
+    missing = [f for f in schema if f not in features]
+    if missing:
+        raise ModelInputError(f"Missing features: {missing}", missing)
+    if schema != list(FEATURE_ORDER):
+        not_trained = [f for f in FEATURE_ORDER if f not in schema]
+        raise ModelInputError(
+            "Model feature schema differs from engine FEATURE_ORDER "
+            f"(live features absent from model: {not_trained}; order/length differ)")
+    bad = [f for f in schema if not np.isfinite(float(features[f]))]
+    if bad:
+        raise ModelInputError(f"Non-finite features: {bad}")
+    vec = [float(features[f]) for f in schema]
     # named columns -> sklearn verifies the live schema matches the trained one
     X = pd.DataFrame([vec], columns=schema, dtype=float) if hasattr(scaler, "feature_names_in_") \
         else np.array([vec], dtype=float)
     Xs = scaler.transform(X)
     pred = int(model.predict(Xs)[0])
-    proba = model.predict_proba(Xs)[0]
+    proba = np.asarray(model.predict_proba(Xs)[0], dtype=float)
     # binary classifier - index 1 = "TP"
-    confidence = float(proba[1]) if len(proba) > 1 else float(proba[0])
-    return pred, confidence
+    if proba.shape != (2,) or not np.all(np.isfinite(proba)) or proba.min() < 0 or proba.max() > 1:
+        raise ValueError(f"Model returned an invalid probability vector: {proba.tolist()}")
+    if pred not in (0, 1):
+        raise ValueError(f"Model returned an invalid class: {pred}")
+    return pred, float(proba[1])
 
 
 def decision_threshold(config: dict, pack: dict | None) -> float:
@@ -271,6 +344,10 @@ class Orchestrator:
             "models_expected": len(self.registry.status),
             "versions_ok": self.registry.all_versions_match,
             "model_status": self.registry.status,
+            # Stage 1 (additive): only VALIDATED packs may trade
+            "validated_models": sorted(s for s, p in self.registry.models.items() if is_validated(p)),
+            "fallback_validated": is_validated(self.registry.fallback),
+            "fallback_trading_allowed": bool(self.config["models"].get("allow_fallback_trading", False)),
         }
 
     @property
@@ -309,59 +386,106 @@ class Orchestrator:
                       f"config.yaml, then re-collect + retrain (training sessions use the rule).")
         return broker_to_utc(ts, self.config, off)
 
-    def handle_price_data(self, req: dict) -> dict:
+    def prepare_setup(self, req: dict) -> tuple[SetupResult, dict | None, str]:
+        """Live view of one decision moment: canonical windows -> engine ->
+        eligibility -> features. Returns ``(setup, features, hold_reason)``;
+        ``hold_reason == ""`` means a model may score ``features``.
+
+        Uses the SAME window and eligibility rules as the collector
+        (``strategy_engine.parity``); the parity tests call this directly.
+        """
         symbol = req.get("symbol", "UNKNOWN")
+        empty = SetupResult(symbol=symbol)
+        try:
+            n = history_lengths(self.config)
+            frames = {tf: to_ohlc_df(req.get(key) or []) for tf, key in REQUEST_KEYS.items()}
+        except Exception as e:
+            return empty, None, f"Bad market data: {e}"
+        # The EA sends exactly the canonical count. A longer payload is trimmed
+        # to its most recent canonical bars; a shorter one HOLDs (check below).
+        frames = {tf: df.tail(n[tf]).reset_index(drop=True) for tf, df in frames.items()}
+
+        # Window checks run in BROKER clock (the clock the bars are stamped in)
+        broker_ts = req.get("timestamp")
+        if broker_ts is None:
+            if frames["M1"].empty:
+                return empty, None, "Bad market data: no timestamp and no 1m bars"
+            broker_ts = float(frames["M1"]["time"].iloc[-1]) + 60
+        try:
+            broker_ts = float(broker_ts)
+        except (TypeError, ValueError):
+            return empty, None, f"Bad market data: invalid timestamp {broker_ts!r}"
+        reason = check_windows(frames, n, broker_ts)
+        if reason:
+            return empty, None, reason
+
+        # Decision moment = close of the newest closed 1m bar, exactly as in
+        # training (the collector decides AT the bar close). Using the raw
+        # TimeCurrent() second instead moved decisions at a session's end
+        # boundary (e.g. 11:00:00 vs 11:00:20 NY) out of the killzone. The
+        # window check above guarantees this close is within the current minute.
+        decision_ts = float(frames["M1"]["time"].iloc[-1]) + 60
+
         md = MarketData(
             symbol=symbol,
-            data_1h=req.get("data_1h", []),
-            data_15m=req.get("data_15m", []),
-            data_1m=req.get("data_1m", []),
-            spread=float(req.get("spread", 0.0)),
-            timestamp=self._utc_timestamp(req),
+            data_1h=frames["H1"].to_dict("records"),
+            data_15m=frames["M15"].to_dict("records"),
+            data_1m=frames["M1"].to_dict("records"),
+            spread=float(req.get("spread", 0.0) or 0.0),
+            timestamp=self._utc_timestamp({**req, "timestamp": decision_ts}),
         )
-        setup = self.engine.analyze(md)
+        try:
+            setup = self.engine.analyze(md)
+        except Exception as e:
+            return empty, None, f"Engine error: {type(e).__name__}: {e}"
 
-        # ---- No setup: HOLD immediately, don't call model ----
-        if not setup.valid:
-            return self._build_response(setup, symbol, action="HOLD", confidence=0.0,
-                                        model_type="N/A", method="ENGINE",
-                                        hold_reason=setup.hold_reason or "No valid setup",
-                                        prediction=0)
+        reason = eligibility_reason(setup)
+        if reason:
+            return setup, None, reason
+        try:
+            features = self.engine.build_features(setup)
+        except Exception as e:
+            return setup, None, f"Feature build error: {type(e).__name__}: {e}"
+        return setup, features, ""
 
-        # ---- Valid setup -> features -> AI ----
-        features = self.engine.build_features(setup)
-        pack, model_type = self.registry.resolve(symbol)
+    def _hold(self, setup, symbol: str, reason: str, *, method: str, model_type: str = "N/A",
+              confidence: float = 0.0, prediction: int = 0, threshold: float | None = None) -> dict:
+        """Every HOLD goes through here: a reason is mandatory and is logged."""
+        if not reason:
+            reason = "HOLD (no reason recorded)"   # should never happen - made visible, not silent
+        return self._build_response(setup, symbol, action="HOLD", confidence=confidence,
+                                    model_type=model_type, method=method, hold_reason=reason,
+                                    prediction=prediction, threshold=threshold)
 
+    def handle_price_data(self, req: dict) -> dict:
+        symbol = req.get("symbol", "UNKNOWN")
+
+        # ---- 1) Canonical data -> engine gate (identical to the collector) ----
+        setup, features, reason = self.prepare_setup(req)
+        if reason:
+            return self._hold(setup, symbol, reason, method="ENGINE")
+
+        # ---- 2) Fail-closed model selection (no score-only, no max-confidence switching) ----
+        pack, model_type, reason = self.registry.select(symbol)
         if pack is None:
-            # No model available - use score-based fallback so system still works
-            score = setup.score.overall
-            pred = 1 if score >= 0.65 else 0
-            confidence = score
-            method = "SCORE_ONLY"
-        else:
-            try:
-                pred, confidence = _predict(pack, features)
-                method = "ML"
-                # Auto-fallback to global model if confidence is very low
-                if (
-                    self.config["models"].get("auto_fallback_to_global", True)
-                    and self.registry.fallback is not None
-                    and pack is not self.registry.fallback
-                    and confidence < float(self.config["models"]["low_confidence_threshold"])
-                ):
-                    p2, c2 = _predict(self.registry.fallback, features)
-                    if c2 > confidence:
-                        pred, confidence, method = p2, c2, "ML_FALLBACK"
-                        model_type = "Fallback (auto)"
-                        pack = self.registry.fallback
-            except Exception as e:
-                print(f"[predict] {symbol}: {e}")
-                pred = 1 if setup.score.overall >= 0.65 else 0
-                confidence = setup.score.overall
-                method = "SCORE_ONLY"
+            return self._hold(setup, symbol, reason, method="NO_MODEL", model_type=model_type)
 
-        # ---- Decision ----
-        min_conf = decision_threshold(self.config, pack if method.startswith("ML") else None)
+        # ---- 3) Prediction (no zero-fill; any error => HOLD) ----
+        try:
+            pred, confidence = _predict(pack, features)
+        except ModelInputError as e:
+            if e.missing:
+                print(f"[features] {symbol}: missing features for {model_type}: {e.missing}")
+            return self._hold(setup, symbol, f"Feature error: {e}", method="FEATURE_ERROR",
+                              model_type=model_type)
+        except Exception as e:
+            print(f"[predict] {symbol}: {type(e).__name__}: {e}")
+            return self._hold(setup, symbol, f"Prediction error: {type(e).__name__}: {e}",
+                              method="PREDICTION_ERROR", model_type=model_type)
+        method = "ML"
+
+        # ---- 4) Decision: the server config is the ONLY confidence authority ----
+        min_conf = decision_threshold(self.config, pack)
         if pred == 1 and confidence >= min_conf:
             action = "BUY" if setup.direction == 1 else ("SELL" if setup.direction == -1 else "HOLD")
             hold_reason = "" if action != "HOLD" else "No direction"
@@ -395,12 +519,13 @@ class Orchestrator:
 
         return self._build_response(setup, symbol, action=action, confidence=confidence,
                                     model_type=model_type, method=method,
-                                    hold_reason=hold_reason, prediction=pred, risk=risk)
+                                    hold_reason=hold_reason, prediction=pred, risk=risk,
+                                    threshold=min_conf)
 
     # -----------------------------------------------------------------
     def _build_response(self, setup, symbol, *, action: str, confidence: float,
                         model_type: str, method: str, hold_reason: str, prediction: int,
-                        risk: dict | None = None) -> dict:
+                        risk: dict | None = None, threshold: float | None = None) -> dict:
         sl = setup.stoploss
         tp = setup.takeprofit
         session_name = setup.session.name if setup.session else "OFF"
@@ -420,6 +545,8 @@ class Orchestrator:
             "signal": signal,
             "action": action,
             "confidence": float(confidence),
+            # Stage 1: the threshold the SERVER applied (sole confidence authority); 0 when no model ran
+            "decision_threshold": float(threshold) if threshold is not None else 0.0,
             "tp_probability": float(tp_prob),
             "sl_probability": float(sl_prob),
             "session": session_name,

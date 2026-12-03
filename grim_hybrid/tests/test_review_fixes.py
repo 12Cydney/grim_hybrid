@@ -189,9 +189,11 @@ def test_half_spread_costs_the_trade():
     assert _simulate_outcome(p, 100, 101, 98, -1, half_spread=0.1) == 0
 
 
-def test_stride_reduces_overlapping_samples(engine, config, synthetic_market):
+def test_stride_reduces_overlapping_samples(engine, config, long_synthetic_market):
+    # Stage 1: canonical 100-bar windows need ~4 days of warm-up and the strict
+    # entry filters are rare on random walks, so this uses a 40-day series.
     from collector.collect_training_data import collect_for_symbol
-    m = synthetic_market
+    m = long_synthetic_market
     a = collect_for_symbol(engine, "XAUUSD", "XAUUSD", m["df_1h"], m["df_15m"], m["df_1m"], config,
                            future_bars_1m=240, stride=1)
     b = collect_for_symbol(engine, "XAUUSD", "XAUUSD", m["df_1h"], m["df_15m"], m["df_1m"], config,
@@ -333,16 +335,27 @@ def test_guardrails_veto_live_signal_and_survive_restart(config, tmp_path, synth
     cfg["risk"]["max_daily_trades"] = 2
     cfg["entry_filters"] = {}            # this test is about risk, not entry filters
     cfg["min_setup_score"] = 0.45
-    # force a confident model so we exercise the entry path regardless of local model files
+    # force a confident model so we exercise the entry path regardless of local model files.
+    # Stage 1: only a VALIDATED pack may trade, so the stub pack carries the marker.
     monkeypatch.setattr(srv, "_predict", lambda pack, f: (1, 0.99))
-    monkeypatch.setattr(srv.ModelRegistry, "resolve", lambda self, s: ({"model": None}, "Test"))
+    monkeypatch.setattr(srv.ModelRegistry, "resolve",
+                        lambda self, s: ({"model": None, "validation": {"status": "VALIDATED"}}, "Test"))
     orch = srv.Orchestrator(cfg, logs_dir=tmp_path)
     m = synthetic_market
-    req = {"symbol": "XAUUSD", "data_1h": m["df_1h"].to_dict("records"),
-           "data_15m": m["df_15m"].to_dict("records"), "data_1m": m["df_1m"].to_dict("records")}
+    # Stage 1: the engine sees canonical 100-bar windows, so pick a decision time
+    # that actually has an eligible setup instead of skipping (no silent skip).
+    req = None
+    for end in range(len(m["df_1m"]), 6000, -15):
+        t_end = float(m["df_1m"]["time"].iloc[end - 1]) + 60
+        cand = {"symbol": "XAUUSD", "timestamp": t_end,
+                "data_1h": m["df_1h"][m["df_1h"]["time"] + 3600 <= t_end].to_dict("records"),
+                "data_15m": m["df_15m"][m["df_15m"]["time"] + 900 <= t_end].to_dict("records"),
+                "data_1m": m["df_1m"].iloc[:end].to_dict("records")}
+        if orch.prepare_setup(cand)[2] == "":
+            req = cand
+            break
+    assert req is not None, "fixture must contain an eligible setup for this risk test"
     first = orch.handle_price_data(req)
-    if first["action"] == "HOLD" and first["method"] == "ENGINE":
-        import pytest; pytest.skip("synthetic fixture produced no engine setup")
     assert first["action"] in ("BUY", "SELL") and first["risk_allowed"] is True
     assert config["risk"]["min_risk_pct"] <= first["risk_pct"] <= config["risk"]["max_risk_pct"]
     assert first["lot_size"] > 0

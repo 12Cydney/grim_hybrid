@@ -48,9 +48,8 @@ def _random_walk(bars, tf_seconds, base_price=2000.0, seed=42, impulse_ratio=60)
     })
 
 
-@pytest.fixture
-def synthetic_market():
-    df_1m = _random_walk(bars=60 * 24 * 5, tf_seconds=60, base_price=2000.0, seed=7)
+def _market(days: int, seed: int = 7, base_price: float = 2000.0) -> dict:
+    df_1m = _random_walk(bars=60 * 24 * days, tf_seconds=60, base_price=base_price, seed=seed)
 
     def resample(rule):
         d = df_1m.copy()
@@ -72,3 +71,17 @@ def synthetic_market():
         "df_15m": resample("15min"),
         "df_1m":  df_1m,
     }
+
+
+@pytest.fixture
+def synthetic_market():
+    # 12 days: the canonical windows (config.history, 100 x H1) need ~4.2 days of
+    # warm-up before the first decision, so 5 days left almost nothing to test.
+    return _market(12)
+
+
+@pytest.fixture(scope="session")
+def long_synthetic_market():
+    """40 days - enough killzone decisions for the strict entry filters to
+    produce collector samples with canonical 100-bar windows."""
+    return _market(40)

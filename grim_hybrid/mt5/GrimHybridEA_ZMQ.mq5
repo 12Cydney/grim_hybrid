@@ -43,7 +43,9 @@ input int    InpTrailingStart    = 50;
 input int    InpTrailingStep     = 10;
 input int    InpMagicNumber      = 123456;
 input int    InpUpdateInterval   = 20;
-input double InpMinConfidence    = 0.65;
+// Stage 1: InpMinConfidence removed. The SERVER (config.yaml models.*) is the
+// only confidence authority; the EA acts on the server's action and keeps
+// its own execution safety checks (spread, cooldown, one position, risk).
 input string InpServerIP         = "127.0.0.1";
 input int    InpServerPort       = 5555;
 input bool   InpUseServerSLTP    = true;    // NEW v4.0 - use server-computed SL/TP prices
@@ -455,7 +457,7 @@ void ProcessSignal()
    if(g_currentSignal.action == "BUY" || g_currentSignal.action == "SELL")
    {
       bool cooled = (TimeCurrent() - g_lastEntryTime) >= (InpEntryCooldownMin * 60);
-      if(!g_tradeInfo.hasPosition && cooled && g_currentSignal.confidence >= InpMinConfidence)
+      if(!g_tradeInfo.hasPosition && cooled)   // confidence already decided by the server (Stage 1)
       {
          ENUM_ORDER_TYPE orderType = (g_currentSignal.action == "BUY") ? ORDER_TYPE_BUY : ORDER_TYPE_SELL;
          ExecuteTrade(orderType, g_currentSignal.confidence, g_currentSignal.session);

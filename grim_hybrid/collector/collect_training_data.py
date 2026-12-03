@@ -37,6 +37,9 @@ from strategy_engine import StrategyEngine, MarketData          # noqa: E402
 from strategy_engine.feature_builder import FEATURE_ORDER       # noqa: E402
 from strategy_engine.utils import load_config, pip_value_for     # noqa: E402
 from strategy_engine.sessions import broker_to_utc              # noqa: E402
+from strategy_engine.parity import (                           # noqa: E402
+    check_windows, eligibility_reason, history_lengths,
+)
 
 
 log = logging.getLogger("collector")
@@ -64,17 +67,45 @@ TF_1H, TF_15M, TF_1M = 3600, 900, 60
 
 
 def closed_slices(df_1h: pd.DataFrame, df_15m: pd.DataFrame, df_1m: pd.DataFrame,
-                  decision_time: float, n_1h: int = 60, n_15m: int = 60, n_1m: int = 30):
+                  decision_time: float, n_1h: int = 100, n_15m: int = 100, n_1m: int = 100):
     """Bars whose CLOSE (open time + timeframe) is <= ``decision_time``.
 
-    Mirrors the live path: the EA sends ``CopyRates(..., start=1, ...)`` so
-    the forming bar is never part of the request.
+    Mirrors the live path: the EA sends ``CopyRates(..., start=1, 100)`` so
+    the forming bar is never part of the request. The collector always passes
+    the counts from ``config.history`` (Stage 1: 100/100/100, same as the EA);
+    the defaults only mirror those values for direct callers.
     """
     return (
         df_1h[df_1h["time"] + TF_1H <= decision_time].tail(n_1h),
         df_15m[df_15m["time"] + TF_15M <= decision_time].tail(n_15m),
         df_1m[df_1m["time"] + TF_1M <= decision_time].tail(n_1m),
     )
+
+
+def evaluate_at(engine: StrategyEngine, symbol: str, df_1h: pd.DataFrame, df_15m: pd.DataFrame,
+                df_1m: pd.DataFrame, decision_time: float, config: dict):
+    """Collector view of ONE decision moment (broker clock ``decision_time``).
+
+    Returns ``(setup_or_None, reason, utc_time)``; ``reason == ""`` means the
+    setup is eligible to become a training sample. Uses the same canonical
+    windows and the same eligibility rule as the live server
+    (``strategy_engine.parity``) - the parity tests call this directly.
+    """
+    utc_time = broker_to_utc(decision_time, config)          # sessions need true UTC
+    n = history_lengths(config)
+    s1h, s15, s1m = closed_slices(df_1h, df_15m, df_1m, decision_time, n["H1"], n["M15"], n["M1"])
+    reason = check_windows({"H1": s1h, "M15": s15, "M1": s1m}, n, decision_time)
+    if reason:
+        return None, reason, utc_time
+    md = MarketData(
+        symbol=symbol,
+        data_1h=s1h.to_dict("records"),
+        data_15m=s15.to_dict("records"),
+        data_1m=s1m.to_dict("records"),
+        timestamp=utc_time,
+    )
+    setup = engine.analyze(md)
+    return setup, eligibility_reason(setup), utc_time
 
 
 # ---------------------------------------------------------------------
@@ -156,7 +187,7 @@ def collect_for_symbol(
         **(config.get("broker_clock") or {}), "mode": clock_mode}}
     samples: list[dict] = []
     n_15m = len(df_15m)
-    min_ctx = 50
+    min_ctx = history_lengths(config)["M15"] - 1     # first index with a full canonical 15m window
     if n_15m < min_ctx + 10:
         log.info("%s: not enough 15m bars (%d)", symbol, n_15m)
         return samples
@@ -175,25 +206,15 @@ def collect_for_symbol(
         utc_time = broker_to_utc(cur_time, clock_cfg)       # sessions need true UTC
         if engine.killzone_blocks(utc_time):
             continue                                         # engine would reject it anyway
-        slice_1h, slice_15m, slice_1m = closed_slices(df_1h, df_15m, df_1m, cur_time)
-        if len(slice_1h) < 30 or len(slice_15m) < 30 or len(slice_1m) < 10:
-            continue
         scanned += 1
 
-        md = MarketData(
-            symbol=symbol,
-            data_1h=slice_1h.to_dict("records"),
-            data_15m=slice_15m.to_dict("records"),
-            data_1m=slice_1m.to_dict("records"),
-            timestamp=utc_time,
-        )
+        # Same canonical windows + eligibility rule as the live server
         try:
-            setup = engine.analyze(md)
+            setup, reason, _ = evaluate_at(engine, symbol, df_1h, df_15m, df_1m, cur_time, clock_cfg)
         except Exception as e:
             log.debug("engine error @ %s: %s", cur_time, e)
             continue
-
-        if not setup.valid or setup.stoploss.distance <= 0 or setup.takeprofit.distance <= 0:
+        if reason:
             continue
 
         entry = setup.entry

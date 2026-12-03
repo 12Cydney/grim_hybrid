@@ -188,9 +188,11 @@ def build_features(setup, config: Mapping) -> dict[str, float]:
         "volume_ratio": float(r.volume_ratio),
     }
 
-    # Ensure every key from FEATURE_ORDER is present (safety net)
-    for k in FEATURE_ORDER:
-        feats.setdefault(k, 0.0)
+    # Every key in FEATURE_ORDER must be computed above. Stage 1: no silent
+    # zero-fill - a missing feature is a bug that must stop training/live.
+    missing = [k for k in FEATURE_ORDER if k not in feats]
+    if missing:
+        raise KeyError(f"build_features did not compute: {missing}")
 
     # Return in canonical order
     return {k: float(feats[k]) for k in FEATURE_ORDER}
