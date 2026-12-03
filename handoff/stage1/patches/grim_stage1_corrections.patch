@@ -1,0 +1,267 @@
+diff --git a/grim_hybrid/config.yaml b/grim_hybrid/config.yaml
+index fd5fd4d..290b5c4 100644
+--- a/grim_hybrid/config.yaml
++++ b/grim_hybrid/config.yaml
+@@ -200,8 +200,9 @@ models:
+   fallback_file: "fallback_model.pkl"
+   # The SERVER is the only confidence authority (Stage 1). The EA no longer
+   # applies its own confidence gate; it acts on the server's action only.
+-  min_confidence: 0.65             # used when a model pack has no validation-picked threshold
+-  use_model_threshold: true        # prefer the threshold the trainer chose on its validation split
++  min_confidence: 0.65             # THE live confidence threshold (server-side, authoritative)
++  use_model_threshold: false       # Stage 1 correction: min_confidence above is authoritative;
++                                   # model-pack thresholds (picked from ~80 validation rows) never override it
+   # Stage 1 fail-closed policy:
+   #  - a model trades only if its pack carries validation.status == "VALIDATED"
+   #    (no current trainer writes this, so every existing pack HOLDs);
+diff --git a/grim_hybrid/server/silver_bullet_server.py b/grim_hybrid/server/silver_bullet_server.py
+index 661e431..e7e917b 100644
+--- a/grim_hybrid/server/silver_bullet_server.py
++++ b/grim_hybrid/server/silver_bullet_server.py
+@@ -304,11 +304,35 @@ def _predict(model_pack: dict, features: dict) -> tuple[int, float]:
+     return pred, float(proba[1])
+ 
+ 
++def _validated_spread(req: dict) -> tuple[float, str]:
++    """Spread as reported by the EA (``SymbolInfoInteger(SYMBOL_SPREAD)``, points).
++
++    Stage 1 correction - no silent default: a missing, non-numeric, boolean,
++    negative or non-finite value returns a HOLD reason. A reported 0 is a real
++    value and is passed through unchanged (nothing is substituted). Spread
++    limits stay where they were (EA ``InpMaxSpread``); this only validates.
++    """
++    if "spread" not in req or req["spread"] is None:
++        return 0.0, "Missing spread"
++    v = req["spread"]
++    if isinstance(v, bool) or not isinstance(v, (int, float)):
++        return 0.0, f"Invalid spread: {v!r}"
++    v = float(v)
++    if not np.isfinite(v):
++        return 0.0, f"Non-finite spread: {v}"
++    if v < 0:
++        return 0.0, f"Negative spread: {v:g}"
++    return v, ""
++
++
+ def decision_threshold(config: dict, pack: dict | None) -> float:
+-    """Validation-picked threshold stored in the model pack (trainer >= v1.1),
+-    else ``models.min_confidence`` from config."""
++    """The server's confidence threshold: ``models.min_confidence``.
++
++    Stage 1 correction: the configured value is authoritative. A pack's own
++    ``threshold`` is consulted ONLY if ``models.use_model_threshold`` is
++    explicitly true (config ships false; a missing key also means false)."""
+     mconf = config["models"]
+-    if pack is not None and mconf.get("use_model_threshold", True):
++    if pack is not None and mconf.get("use_model_threshold", False) is True:
+         t = pack.get("threshold")
+         if isinstance(t, (int, float)) and 0.0 < float(t) < 1.0:
+             return float(t)
+@@ -416,6 +440,9 @@ class Orchestrator:
+         except (TypeError, ValueError):
+             return empty, None, f"Bad market data: invalid timestamp {broker_ts!r}"
+         reason = check_windows(frames, n, broker_ts)
++        if reason:
++            return empty, None, reason
++        spread, reason = _validated_spread(req)
+         if reason:
+             return empty, None, reason
+ 
+@@ -431,7 +458,7 @@ class Orchestrator:
+             data_1h=frames["H1"].to_dict("records"),
+             data_15m=frames["M15"].to_dict("records"),
+             data_1m=frames["M1"].to_dict("records"),
+-            spread=float(req.get("spread", 0.0) or 0.0),
++            spread=spread,                       # validated above - never defaulted
+             timestamp=self._utc_timestamp({**req, "timestamp": decision_ts}),
+         )
+         try:
+diff --git a/grim_hybrid/tests/test_end_to_end.py b/grim_hybrid/tests/test_end_to_end.py
+index 86db660..a33837f 100644
+--- a/grim_hybrid/tests/test_end_to_end.py
++++ b/grim_hybrid/tests/test_end_to_end.py
+@@ -139,6 +139,7 @@ def test_tcp_server_ping_and_analyze(synthetic_market):
+         req = {
+             "type": "PRICE_DATA_MTF",
+             "symbol": synthetic_market["symbol"],
++            "spread": 20,
+             "data_1h":  synthetic_market["df_1h"].to_dict("records"),
+             "data_15m": synthetic_market["df_15m"].to_dict("records"),
+             "data_1m":  synthetic_market["df_1m"].to_dict("records"),
+diff --git a/grim_hybrid/tests/test_review_fixes.py b/grim_hybrid/tests/test_review_fixes.py
+index 7fa088e..4edfcf8 100644
+--- a/grim_hybrid/tests/test_review_fixes.py
++++ b/grim_hybrid/tests/test_review_fixes.py
+@@ -248,9 +248,18 @@ def test_trainer_threshold_from_validation_and_server_uses_it(tmp_path, config):
+     assert 0.5 <= metrics["threshold"] <= 0.95 and metrics["val_samples"] > 0
+     _save(model, sc, metrics, list("abcd"), tmp_path, "t_model.pkl")
+     pack = joblib.load(tmp_path / "t_model.pkl")
+-    assert decision_threshold(config, pack) == metrics["threshold"]
++    assert pack["threshold"] == metrics["threshold"]           # trainer still stores it
++    # Stage 1 correction: server config is authoritative - the pack threshold is ignored
++    assert config["models"]["use_model_threshold"] is False
++    assert decision_threshold(config, pack) == config["models"]["min_confidence"]
+     assert decision_threshold(config, {"model": 1}) == config["models"]["min_confidence"]
+     assert decision_threshold(config, None) == config["models"]["min_confidence"]
++    # only an explicit opt-in would let a pack override it
++    import copy
++    opt_in = copy.deepcopy(config); opt_in["models"]["use_model_threshold"] = True
++    assert decision_threshold(opt_in, pack) == metrics["threshold"]
++    no_key = copy.deepcopy(config); no_key["models"].pop("use_model_threshold")
++    assert decision_threshold(no_key, pack) == config["models"]["min_confidence"]
+ 
+ 
+ def test_trainer_has_no_deprecated_label_encoder_flag():
+@@ -281,7 +290,7 @@ def test_every_decision_is_persisted(config, tmp_path, synthetic_market):
+     status = json.loads((tmp_path / "model_status.json").read_text())
+     assert status["models_expected"] == len(config["symbols"]) + 1
+     m = synthetic_market
+-    req = {"symbol": "XAUUSD", "data_1h": m["df_1h"].to_dict("records"),
++    req = {"symbol": "XAUUSD", "spread": 20, "data_1h": m["df_1h"].to_dict("records"),
+            "data_15m": m["df_15m"].to_dict("records"), "data_1m": m["df_1m"].to_dict("records")}
+     r1 = orch.handle_price_data(req)
+     orch.handle_price_data(req)
+@@ -347,7 +356,7 @@ def test_guardrails_veto_live_signal_and_survive_restart(config, tmp_path, synth
+     req = None
+     for end in range(len(m["df_1m"]), 6000, -15):
+         t_end = float(m["df_1m"]["time"].iloc[end - 1]) + 60
+-        cand = {"symbol": "XAUUSD", "timestamp": t_end,
++        cand = {"symbol": "XAUUSD", "timestamp": t_end, "spread": 20,
+                 "data_1h": m["df_1h"][m["df_1h"]["time"] + 3600 <= t_end].to_dict("records"),
+                 "data_15m": m["df_15m"][m["df_15m"]["time"] + 900 <= t_end].to_dict("records"),
+                 "data_1m": m["df_1m"].iloc[:end].to_dict("records")}
+diff --git a/grim_hybrid/tests/test_stage1_fail_closed.py b/grim_hybrid/tests/test_stage1_fail_closed.py
+index ac39da4..0183789 100644
+--- a/grim_hybrid/tests/test_stage1_fail_closed.py
++++ b/grim_hybrid/tests/test_stage1_fail_closed.py
+@@ -96,7 +96,7 @@ def test_validated_symbol_model_trades(config, tmp_path, eligible_req):
+     o = make_orch(config, tmp_path, symbol_pack=pack(0.9, threshold=0.6))
+     r = o.handle_price_data(eligible_req)
+     assert r["action"] in ("BUY", "SELL") and r["method"] == "ML"
+-    assert r["decision_threshold"] == 0.6
++    assert r["decision_threshold"] == config["models"]["min_confidence"] == 0.65   # not the pack's 0.6
+ 
+ 
+ # ---------------------------------------------------------------- missing / unvalidated models
+@@ -261,14 +261,93 @@ def test_valid_setup_without_usable_sl_tp_holds(config, tmp_path, capsys, eligib
+ 
+ # ---------------------------------------------------------------- threshold authority
+ def test_server_threshold_is_the_authority(config, tmp_path, eligible_req):
+-    hold = make_orch(config, tmp_path, symbol_pack=pack(0.75, threshold=0.80)).handle_price_data(eligible_req)
+-    assert hold["action"] == "HOLD" and "below 80%" in hold["hold_reason"] and hold["decision_threshold"] == 0.80
+-    go = make_orch(config, tmp_path, symbol_pack=pack(0.85, threshold=0.80)).handle_price_data(eligible_req)
+-    assert go["action"] in ("BUY", "SELL")
+-    cfg_only = make_orch(config, tmp_path, symbol_pack=pack(0.70, threshold=0.60),
+-                         use_model_threshold=False).handle_price_data(eligible_req)
+-    assert cfg_only["decision_threshold"] == config["models"]["min_confidence"] == 0.65
+-    assert cfg_only["action"] in ("BUY", "SELL")
++    """Stage 1 correction: config models.min_confidence (0.65) decides; a pack's
++    own threshold never overrides it, whether stricter or looser."""
++    assert config["models"]["use_model_threshold"] is False
++    thr = config["models"]["min_confidence"]
++    assert thr == 0.65
++    # pack says 0.80 (stricter) - 0.75 still trades because the server threshold is 0.65
++    looser_server = make_orch(config, tmp_path, symbol_pack=pack(0.75, threshold=0.80)).handle_price_data(eligible_req)
++    assert looser_server["action"] in ("BUY", "SELL") and looser_server["decision_threshold"] == thr
++    # pack says 0.50 (looser) - 0.60 still HOLDs because the server threshold is 0.65
++    stricter_server = make_orch(config, tmp_path, symbol_pack=pack(0.60, threshold=0.50)).handle_price_data(eligible_req)
++    assert stricter_server["action"] == "HOLD" and stricter_server["decision_threshold"] == thr
++    assert "below 65%" in stricter_server["hold_reason"]
++    # boundary: exactly the threshold trades
++    at = make_orch(config, tmp_path, symbol_pack=pack(0.65, threshold=0.99)).handle_price_data(eligible_req)
++    assert at["action"] in ("BUY", "SELL")
++    # pack with no threshold at all - same authority
++    p = pack(0.70); p.pop("threshold")
++    assert make_orch(config, tmp_path, symbol_pack=p).handle_price_data(eligible_req)["decision_threshold"] == thr
++
++
++def test_pack_threshold_cannot_unlock_an_unvalidated_pack(config, tmp_path, capsys, eligible_req):
++    o = make_orch(config, tmp_path, symbol_pack=pack(0.99, validated=False, threshold=0.01))
++    assert_logged_hold(o.handle_price_data(eligible_req), tmp_path, capsys, r"not validated")
++
++
++# ---------------------------------------------------------------- spread (no silent default)
++@pytest.mark.parametrize("mutate,pattern", [
++    (lambda r: {k: v for k, v in r.items() if k != "spread"}, r"^Missing spread$"),
++    (lambda r: {**r, "spread": None}, r"^Missing spread$"),
++    (lambda r: {**r, "spread": -1}, r"^Negative spread: -1$"),
++    (lambda r: {**r, "spread": -0.5}, r"^Negative spread: -0\.5$"),
++    (lambda r: {**r, "spread": float("nan")}, r"^Non-finite spread: nan$"),
++    (lambda r: {**r, "spread": float("inf")}, r"^Non-finite spread: inf$"),
++    (lambda r: {**r, "spread": float("-inf")}, r"^Non-finite spread: -inf$"),
++    (lambda r: {**r, "spread": "20"}, r"^Invalid spread: '20'$"),
++    (lambda r: {**r, "spread": True}, r"^Invalid spread: True$"),
++    (lambda r: {**r, "spread": [20]}, r"^Invalid spread: \[20\]$"),
++], ids=["missing", "null", "negative_int", "negative_float", "nan", "inf", "neg_inf",
++        "string", "bool", "list"])
++def test_bad_spread_holds(config, tmp_path, capsys, eligible_req, mutate, pattern):
++    o = make_orch(config, tmp_path, symbol_pack=pack(0.99))
++    r = o.handle_price_data(mutate(eligible_req))
++    assert r["method"] == "ENGINE"
++    assert_logged_hold(r, tmp_path, capsys, pattern)
++
++
++def test_bad_spread_on_the_wire_holds(config, tmp_path, eligible_req):
++    """JSON tokens NaN / Infinity (accepted by json.loads) must also HOLD."""
++    import json
++    o = make_orch(config, tmp_path, symbol_pack=pack(0.99))
++    for token, pattern in (("NaN", "Non-finite"), ("Infinity", "Non-finite"), ("-3", "Negative")):
++        wire = json.dumps({**eligible_req, "spread": 0}).replace('"spread": 0', f'"spread": {token}')
++        r = o.handle_price_data(json.loads(wire))
++        assert r["action"] == "HOLD" and r["hold_reason"].startswith(pattern), r["hold_reason"]
++
++
++def test_zero_spread_is_a_reported_value_not_a_default(config, tmp_path, eligible_req, monkeypatch):
++    """0 is accepted only when the EA actually sends 0; it is passed through
++    unchanged, and the same request without the key HOLDs."""
++    o = make_orch(config, tmp_path, symbol_pack=pack(0.99))
++    seen = {}
++    real = o.engine.analyze
++
++    def spy(md):
++        seen["spread"] = md.spread
++        return real(md)
++    monkeypatch.setattr(o.engine, "analyze", spy)
++    for v in (0, 0.0):
++        r = o.handle_price_data({**eligible_req, "spread": v})
++        assert r["action"] in ("BUY", "SELL") and seen["spread"] == 0.0
++    r = o.handle_price_data({**eligible_req, "spread": 37})
++    assert r["action"] in ("BUY", "SELL") and seen["spread"] == 37.0     # passed through as sent
++    seen.clear()
++    r = o.handle_price_data({k: v for k, v in eligible_req.items() if k != "spread"})
++    assert r["hold_reason"] == "Missing spread" and "spread" not in seen  # engine never ran
++
++
++def test_no_silent_spread_default_in_server_source():
++    src = (ROOT / "server" / "silver_bullet_server.py").read_text()
++    assert 'req.get("spread", 0.0)' not in src and "or 0.0)" not in src
++
++
++def test_ea_spread_limit_unchanged():
++    src = (ROOT / "mt5" / "GrimHybridEA_ZMQ.mq5").read_text()
++    assert re.search(r"input int\s+InpMaxSpread\s*=\s*300;", src)
++    assert "if(spread > InpMaxSpread) { UpdatePanel(); return; }" in src
++    assert '"\\"spread\\":" + IntegerToString((int)SymbolInfoInteger(g_symbol, SYMBOL_SPREAD))' in src
+ 
+ 
+ def test_ea_has_no_independent_confidence_gate():
+diff --git a/grim_hybrid/tests/test_stage1_parity.py b/grim_hybrid/tests/test_stage1_parity.py
+index d62398f..032c41c 100644
+--- a/grim_hybrid/tests/test_stage1_parity.py
++++ b/grim_hybrid/tests/test_stage1_parity.py
+@@ -1,6 +1,15 @@
+ """
+ Stage 1 - train/live parity.
+ 
++SCOPE OF EVIDENCE - read before citing these results:
++  These tests prove CODE-PATH parity on SYNTHETIC data only: given the same
++  bars, the collector and the live server compute the same gate outcome and
++  the same feature vector. The data is a seeded random walk, not market data,
++  and the "EA" is a Python emulator of the MQL5 request code, not the compiled
++  EA running in MT5. They say nothing about real-market correctness, real
++  broker feeds (gaps, tick timing, DST clock offsets), the profitability of
++  any setup, or the quality of any model. Do not describe them as such.
++
+ The SAME broker-clock history is fed to
+   * the collector:   collector.collect_training_data.evaluate_at(...)
+   * the live server: Orchestrator.prepare_setup(<EA request>)
