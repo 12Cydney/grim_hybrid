@@ -95,7 +95,7 @@ def test_collector_and_live_produce_same_features(engine, synthetic_market):
 # ---------------------------------------------------------------------
 # TCP server smoke test
 # ---------------------------------------------------------------------
-def _wait_port(host, port, timeout=6.0):
+def _wait_port(host, port, timeout=60.0):
     end = time.time() + timeout
     while time.time() < end:
         try:

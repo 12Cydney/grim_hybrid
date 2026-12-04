@@ -647,7 +647,8 @@ class EAHandler(socketserver.BaseRequestHandler):
             try:
                 req = json.loads(line)
             except json.JSONDecodeError as e:
-                err = json.dumps({"status": "error", "message": f"bad json: {e}"}) + "\n"
+                err = json.dumps({"status": "error", "message": f"bad json: {e}",
+                                  "request_id": None}) + "\n"
                 try:
                     self.request.sendall(err.encode("utf-8"))
                 except Exception:
@@ -664,6 +665,7 @@ class EAHandler(socketserver.BaseRequestHandler):
             else:
                 resp = {"status": "error", "message": f"Unknown type: {msg_type}"}
 
+            resp["request_id"] = req.get("request_id")   # EA ties the reply to its request
             self.request.sendall((json.dumps(resp, separators=(",", ":")) + "\n").encode("utf-8"))
         except socket.timeout:
             pass
@@ -678,9 +680,41 @@ class ThreadedTCPServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
     allow_reuse_address = True
 
 
+def is_loopback_host(host: str) -> bool:
+    """True only for a loopback bind address (127.0.0.0/8, ::1, 'localhost')."""
+    import ipaddress
+    host = str(host).strip()
+    if host.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def check_bind_host(host: str, allow_remote: bool) -> str | None:
+    """Return an error message if binding to *host* is not allowed, else None."""
+    if is_loopback_host(host) or allow_remote:
+        return None
+    return (f"Refusing to bind to non-loopback host {host!r}: the server has no authentication. "
+            f"Set server.host to 127.0.0.1 in config.yaml, or start with --allow-remote "
+            f"if remote access is really intended.")
+
+
 def main():
     global ORCH, CFG
+    args = sys.argv[1:]
+    allow_remote = "--allow-remote" in args
+    positional = [a for a in args if not a.startswith("--")]
+
     CFG = load_config()
+    host = CFG["server"]["host"]
+    err = check_bind_host(host, allow_remote)
+    if err:
+        print(f"ERROR: {err}")
+        sys.exit(2)
+    if not is_loopback_host(host):
+        print(f"WARNING: --allow-remote given; binding to {host} (no authentication)")
 
     print("=" * 60)
     print("GRIM HYBRID SILVER BULLET SERVER v1.0")
@@ -688,8 +722,7 @@ def main():
 
     ORCH = Orchestrator(CFG)
 
-    host = CFG["server"]["host"]
-    port = int(sys.argv[1]) if len(sys.argv) > 1 else int(CFG["server"]["port"])
+    port = int(positional[0]) if positional else int(CFG["server"]["port"])
     print(f"TCP listening on: {host}:{port}")
     print(f"Feature count:    {len(ORCH.engine.feature_names())}")
     print(f"Symbol models:    {list(ORCH.registry.models.keys()) or 'none'}")

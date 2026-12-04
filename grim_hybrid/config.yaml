@@ -6,7 +6,7 @@
 # =====================================================================
 
 server:
-  host: "0.0.0.0"
+  host: "127.0.0.1"   # loopback only; non-loopback needs --allow-remote
   port: 5555
   recv_buf: 65536
   socket_timeout: 10.0

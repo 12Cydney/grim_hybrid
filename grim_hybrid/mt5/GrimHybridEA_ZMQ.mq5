@@ -26,12 +26,19 @@
    int    closesocket(int s);
    ushort htons(ushort hostshort);
    uint   inet_addr(uchar& cp[]);
+   int    setsockopt(int s, int level, int optname, int& optval, int optlen);
 #import
 
 #define AF_INET      2
 #define SOCK_STREAM  1
 #define IPPROTO_TCP  6
 #define INADDR_NONE  0xFFFFFFFF
+#define SOL_SOCKET   0xFFFF
+#define SO_SNDTIMEO  0x1005
+#define SO_RCVTIMEO  0x1006
+#define SOCKET_TIMEOUT_MS  5000     // per send/recv call (Windows: DWORD milliseconds)
+#define REQUEST_DEADLINE_MS 5000    // whole request, connect excluded
+#define MAX_RESPONSE_BYTES 65536
 
 input string InpSymbol           = "";
 input double InpRiskPercent      = 1.0;
@@ -83,6 +90,7 @@ datetime g_lastPingTime = 0;
 datetime g_lastPredictionTime = 0;
 datetime g_lastEntryTime = 0;
 int      g_requestId = 0;
+int      g_lastSentRequestId = 0;   // id of the PRICE_DATA_MTF request whose reply we expect
 string   g_panelPrefix = "SB_";
 int      g_socket = -1;
 
@@ -160,6 +168,19 @@ int OnInit()
    Print("Grim Hybrid EA v4.0 | Symbol=", g_symbol,
          " Risk=", InpRiskPercent, "% Server=", InpServerIP, ":", InpServerPort);
 
+   // Invalid server IP -> refuse to load (no silent fallback to 127.0.0.1).
+   uchar addr_check[];
+   if(!PackServerAddress(addr_check))
+   {
+      Print("ERROR: invalid InpServerIP '", InpServerIP, "' - EA will not start");
+      return(INIT_PARAMETERS_INCORRECT);
+   }
+   if(InpServerIP != "127.0.0.1")
+      Print("WARNING: InpServerIP '", InpServerIP, "' is not loopback (127.0.0.1)");
+
+   if(!InpUseServerSLTP)
+      Print("WARNING: InpUseServerSLTP=false - trading is DISABLED (no fallback stops). Signals are display-only.");
+
    if(!InitializeSocket())
    {
       Print("ERROR: WSAStartup failed");
@@ -231,8 +252,10 @@ void CleanupSocket()
 //+------------------------------------------------------------------+
 //| Build sockaddr_in from InpServerIP using inet_addr()             |
 //+------------------------------------------------------------------+
-void PackServerAddress(uchar& addr_buf[])
+bool PackServerAddress(uchar& addr_buf[])
 {
+   if(InpServerIP == "") return false;
+
    ArrayResize(addr_buf, 16);
    ArrayInitialize(addr_buf, 0);
 
@@ -249,25 +272,35 @@ void PackServerAddress(uchar& addr_buf[])
 
    if(ip_net == INADDR_NONE)
    {
-      Print("ERROR: Invalid IP '", InpServerIP, "' -> using 127.0.0.1");
-      addr_buf[4] = 127; addr_buf[5] = 0; addr_buf[6] = 0; addr_buf[7] = 1;
-      return;
+      Print("ERROR: Invalid IP '", InpServerIP, "'");
+      return false;
    }
    addr_buf[4] = (uchar)( ip_net        & 0xFF);
    addr_buf[5] = (uchar)((ip_net >> 8)  & 0xFF);
    addr_buf[6] = (uchar)((ip_net >> 16) & 0xFF);
    addr_buf[7] = (uchar)((ip_net >> 24) & 0xFF);
+   return true;
 }
 
 bool ConnectToServer()
 {
    if(g_socket != -1) { closesocket(g_socket); g_socket = -1; }
 
-   g_socket = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-   if(g_socket < 0) return false;
-
    uchar addr_buf[];
-   PackServerAddress(addr_buf);
+   if(!PackServerAddress(addr_buf)) return false;
+
+   g_socket = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+   if(g_socket < 0) { g_socket = -1; return false; }
+
+   // Never talk to the server without a timeout: a hung server must not freeze OnTimer.
+   int tmo = SOCKET_TIMEOUT_MS;
+   if(setsockopt(g_socket, SOL_SOCKET, SO_RCVTIMEO, tmo, 4) != 0 ||
+      setsockopt(g_socket, SOL_SOCKET, SO_SNDTIMEO, tmo, 4) != 0)
+   {
+      Print("ERROR: setsockopt timeout failed - request not sent");
+      closesocket(g_socket); g_socket = -1;
+      return false;
+   }
 
    if(connect(g_socket, addr_buf, 16) < 0)
    {
@@ -295,21 +328,42 @@ string SendRequest(string json_request)
    }
 
    string accumulated = "";
-   uchar recv_buf[65536];
-   for(int i = 0; i < 200; i++)
+   int    totalBytes  = 0;
+   bool   gotNewline  = false;
+   bool   timedOut    = false;
+   uint   started     = GetTickCount();
+   uchar  recv_buf[MAX_RESPONSE_BYTES];
+   while(true)
    {
+      if(GetTickCount() - started > REQUEST_DEADLINE_MS) { timedOut = true; break; }
       ArrayInitialize(recv_buf, 0);
       int received = recv(g_socket, recv_buf, ArraySize(recv_buf), 0);
-      if(received <= 0) break;
+      if(received < 0) { timedOut = true; break; }   // SO_RCVTIMEO expiry or socket error
+      if(received == 0) break;                        // peer closed
+      totalBytes += received;
+      if(totalBytes > MAX_RESPONSE_BYTES) break;
       accumulated += CharArrayToString(recv_buf, 0, received, CP_UTF8);
-      if(StringFind(accumulated, "\n") >= 0) break;
+      if(StringFind(accumulated, "\n") >= 0) { gotNewline = true; break; }
    }
 
    closesocket(g_socket); g_socket = -1;
 
+   if(totalBytes > MAX_RESPONSE_BYTES)
+   {
+      Print("RESPONSE REJECTED: too long (", totalBytes, " bytes > ", MAX_RESPONSE_BYTES, ")");
+      return "";
+   }
+   if(!gotNewline)
+   {
+      if(timedOut)
+         Print("RESPONSE TIMEOUT after ", (GetTickCount() - started), " ms (", totalBytes, " bytes, no newline)");
+      else
+         Print("INCOMPLETE RESPONSE (no newline, ", totalBytes, " bytes)");
+      return "";
+   }
+
    int nl = StringFind(accumulated, "\n");
-   if(nl >= 0) accumulated = StringSubstr(accumulated, 0, nl);
-   return accumulated;
+   return StringSubstr(accumulated, 0, nl);
 }
 
 //+------------------------------------------------------------------+
@@ -454,6 +508,24 @@ void ProcessSignal()
    ParseSignalResponse(response);
    g_lastPredictionTime = TimeCurrent();
 
+   // Stage 1 safety: only act on a successful reply to THIS request for THIS symbol.
+   string respStatus = GetJSONString(response, "status");
+   string respSymbol = GetJSONString(response, "symbol");
+   int    respId     = GetJSONInt(response, "request_id");   // missing/null -> 0, never a valid id
+   if(respStatus != "success")
+   {
+      Print("RESPONSE REJECTED: status='", respStatus, "' (expected 'success') - HOLD");
+      g_currentSignal.action = "HOLD";
+      return;
+   }
+   if(respId != g_lastSentRequestId || respSymbol != g_symbol)
+   {
+      Print("RESPONSE REJECTED: id/symbol mismatch (got id=", respId, " symbol='", respSymbol,
+            "', expected id=", g_lastSentRequestId, " symbol='", g_symbol, "') - HOLD");
+      g_currentSignal.action = "HOLD";
+      return;
+   }
+
    if(g_currentSignal.action == "BUY" || g_currentSignal.action == "SELL")
    {
       bool cooled = (TimeCurrent() - g_lastEntryTime) >= (InpEntryCooldownMin * 60);
@@ -501,6 +573,7 @@ void ParseSignalResponse(string json)
 string BuildRequestJSON()
 {
    g_requestId++;
+   g_lastSentRequestId = g_requestId;
    string json = "{";
    json += "\"type\":\"PRICE_DATA_MTF\",";
    json += "\"request_id\":" + IntegerToString(g_requestId) + ",";
@@ -617,35 +690,55 @@ void ExecuteTrade(ENUM_ORDER_TYPE orderType, double confidence, string session)
    else
       price = SymbolInfoDouble(g_symbol, SYMBOL_BID);
 
-   // v4.0: prefer server-computed SL/TP (intelligent multi-location eval).
-   // Falls back to legacy CalculateSLDistance() if server didn't provide them
-   // or InpUseServerSLTP is disabled.
-   if(InpUseServerSLTP && g_currentSignal.sl_price > 0 && g_currentSignal.tp_price > 0)
+   // Stage 1 safety: server SL/TP is the ONLY source of stops. No EA-made fallback
+   // stop (CalculateSLDistance is no longer used to open trades).
+   if(!InpUseServerSLTP)
    {
-      sl = NormalizeDouble(g_currentSignal.sl_price, digits);
-      tp = NormalizeDouble(g_currentSignal.tp_price, digits);
-      slDistance = MathAbs(price - sl);
-      Print("Using SERVER SL/TP - kind=", g_currentSignal.sl_kind, "/", g_currentSignal.tp_kind,
-            " R:R=", DoubleToString(g_currentSignal.rr_planned, 2));
+      Print("TRADE BLOCKED: InpUseServerSLTP=false - trading disabled (no fallback stops)");
+      return;
    }
-   else
+   double rawSL = g_currentSignal.sl_price;
+   double rawTP = g_currentSignal.tp_price;
+   if(!MathIsValidNumber(rawSL) || !MathIsValidNumber(rawTP) || rawSL <= 0 || rawTP <= 0)
    {
-      slDistance = CalculateSLDistance();
-      if(slDistance == 0) slDistance = 500 * point;
-      double tpDistance = slDistance * InpRiskRewardRatio;
-      if(orderType == ORDER_TYPE_BUY)
-      {
-         sl = NormalizeDouble(price - slDistance, digits);
-         tp = NormalizeDouble(price + tpDistance, digits);
-      }
-      else
-      {
-         sl = NormalizeDouble(price + slDistance, digits);
-         tp = NormalizeDouble(price - tpDistance, digits);
-      }
+      Print("TRADE BLOCKED: server SL/TP missing/invalid (sl=", rawSL, " tp=", rawTP, ")");
+      return;
    }
+   if(!MathIsValidNumber(price) || price <= 0)
+   {
+      Print("TRADE BLOCKED: invalid execution price (", price, ")");
+      return;
+   }
+   sl = NormalizeDouble(rawSL, digits);
+   tp = NormalizeDouble(rawTP, digits);
+
+   bool sidesOk = (orderType == ORDER_TYPE_BUY) ? (sl > 0 && sl < price && price < tp)
+                                                : (tp > 0 && tp < price && price < sl);
+   if(!sidesOk)
+   {
+      Print("TRADE BLOCKED: invalid SL/TP (", (orderType == ORDER_TYPE_BUY ? "BUY" : "SELL"),
+            " price=", DoubleToString(price, digits), " sl=", DoubleToString(sl, digits),
+            " tp=", DoubleToString(tp, digits), ")");
+      return;
+   }
+   slDistance = MathAbs(price - sl);
+   double minStop = (double)SymbolInfoInteger(g_symbol, SYMBOL_TRADE_STOPS_LEVEL) * point;
+   if(slDistance < minStop)
+   {
+      Print("TRADE BLOCKED: invalid SL/TP (SL distance ", DoubleToString(slDistance, digits),
+            " < broker stops level ", DoubleToString(minStop, digits), ")");
+      return;
+   }
+   Print("Using SERVER SL/TP - kind=", g_currentSignal.sl_kind, "/", g_currentSignal.tp_kind,
+         " R:R=", DoubleToString(g_currentSignal.rr_planned, 2));
 
    double lots = CalculateLotSize(slDistance);
+   if(!MathIsValidNumber(lots) || lots <= 0)
+   {
+      Print("TRADE BLOCKED: lot size unavailable (risk_pct=", g_currentSignal.risk_pct,
+            " slDistance=", DoubleToString(slDistance, digits), ")");
+      return;
+   }
 
    MqlTradeRequest request = {};
    MqlTradeResult  result  = {};
@@ -689,12 +782,31 @@ double CalculateSLDistance()
 
 double CalculateLotSize(double slDistance)
 {
+   // Stage 1 safety: returns 0 (= do not trade) whenever a size cannot be computed
+   // honestly. The server's risk_pct is the only risk source (no InpRiskPercent
+   // fallback), and lots are never bumped up to the broker minimum.
+   if(!InpUseServerRisk)
+   {
+      Print("LOT SIZE: InpUseServerRisk=false - server risk_pct is required, not trading");
+      return 0;
+   }
+   double riskPct = g_currentSignal.risk_pct;
+   if(!MathIsValidNumber(riskPct) || riskPct <= 0)
+   {
+      Print("LOT SIZE: server risk_pct missing/invalid (", riskPct, ")");
+      return 0;
+   }
+   if(!MathIsValidNumber(slDistance) || slDistance <= 0) return 0;
+
    double balance   = AccountInfoDouble(ACCOUNT_BALANCE);
-   double riskPct   = (InpUseServerRisk && g_currentSignal.risk_pct > 0) ? g_currentSignal.risk_pct : InpRiskPercent;
    double risk      = balance * riskPct / 100.0;
    double tickVal   = SymbolInfoDouble(g_symbol, SYMBOL_TRADE_TICK_VALUE);
    double tickSize  = SymbolInfoDouble(g_symbol, SYMBOL_TRADE_TICK_SIZE);
-   if(tickSize == 0 || tickVal == 0) return SymbolInfoDouble(g_symbol, SYMBOL_VOLUME_MIN);
+   if(tickSize <= 0 || tickVal <= 0)
+   {
+      Print("LOT SIZE: tick size/value unavailable (size=", tickSize, " value=", tickVal, ")");
+      return 0;
+   }
 
    double slPoints = slDistance / tickSize;
    double lots     = risk / (slPoints * tickVal);
@@ -702,10 +814,15 @@ double CalculateLotSize(double slDistance)
    double minLot  = SymbolInfoDouble(g_symbol, SYMBOL_VOLUME_MIN);
    double maxLot  = SymbolInfoDouble(g_symbol, SYMBOL_VOLUME_MAX);
    double lotStep = SymbolInfoDouble(g_symbol, SYMBOL_VOLUME_STEP);
+   if(!MathIsValidNumber(lots) || lots < minLot || lotStep <= 0)
+   {
+      Print("LOT SIZE: computed lots ", lots, " below broker minimum ", minLot, " (or invalid) - not trading");
+      return 0;
+   }
 
-   lots = MathMax(minLot, lots);
    lots = MathMin(maxLot, lots);
    lots = MathFloor(lots / lotStep) * lotStep;
+   if(lots < minLot) return 0;
    return lots;
 }
 
