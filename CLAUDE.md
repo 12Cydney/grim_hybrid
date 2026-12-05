@@ -29,7 +29,7 @@ Zero spread accepted; missing/invalid spread HOLDs · `min_confidence: 0.65` is 
 pip install -r grim_hybrid/requirements.txt pytest
 cd grim_hybrid && python -m pytest tests -rs -q
 ```
-Expected: 130 passed + 4 skipped (no local `.pkl` packs) or 134 passed (with packs and pinned versions). Run from `grim_hybrid/`; `backend/pytest.ini` is for the web app and needs pytest-xdist.
+Expected on the Stage 2 branch: 197 passed + 4 skipped (no local `.pkl` packs) or 201 passed (with packs and pinned versions). Stage 1 alone was 130 + 4 skipped. The full suite takes about 28 minutes. Run from `grim_hybrid/`; `backend/pytest.ini` is for the web app and needs pytest-xdist.
 
 ## Facts worth knowing
 - Transport is plain TCP on port 5555 (the `_ZMQ` name is historical).

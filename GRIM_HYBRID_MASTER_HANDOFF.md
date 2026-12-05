@@ -74,8 +74,8 @@ Despite the `_ZMQ` name, transport is **plain TCP** (`socketserver` in Python, `
 | `server/silver_bullet_server.py` | TCP orchestrator, model registry and selection, prediction, decision |
 | `server/decision_log.py` | Per-NY-day decision CSVs |
 | `risk/risk_engine.py` | Sizing, guardrails, position book (persisted) |
-| `collector/collect_training_data.py` | Historical replay → labelled samples (MT5, `--from-csv`, or `--synthetic`) |
-| `trainer/train_model.py` | Per-symbol + fallback XGBoost; chronological split (see audit for its flaws) |
+| `collector/collect_training_data.py` | Historical replay → labelled samples (MT5, `--from-csv`, or `--synthetic`). Stage 2: `--out` required, `training_data.csv` always refused, `--overwrite` needed to replace a file, inputs validated on load (`collector/validation.py`), `<out>.stats.json` counts timeout/ambiguous |
+| `trainer/train_model.py` | Per-symbol + fallback XGBoost. Stage 2: CSV validated, no `fillna`, one time-sorted global split (64/16/20) with 8h embargo shared by all models |
 | `scripts/check_models.py` | Pre-flight: packs load, library versions match |
 | `mt5/GrimHybridEA_ZMQ.mq5` | Execution-only EA |
 | `mt5/history_dump.mq5` | MT5 script exporting H1/M15/M1 CSVs (**do not modify** without approval) |
@@ -117,8 +117,8 @@ Audit notes on definitions (owner decisions pending, not changed): OB = highest-
 ## 5. Data and ML pipeline
 
 1. **Export:** `history_dump.mq5` → `MQL5/Files/grim_hybrid_history/<SYM>_{H1,M15,M1}.csv` (`time` = broker server time). Audit issues: includes the forming bar, no spread column, no gap/count checks, no recorded GMT offset (H8–H10, C1).
-2. **Collect:** `collect_training_data.py` (`--from-csv DIR`, MT5 bindings, or `--synthetic`). Walks 15m closes, skips non-killzone times, evaluates via `evaluate_at()` (same windows and eligibility as live), labels by replaying up to 480 1m bars: TP first = 1, SL first = 0, both in one bar = dropped, neither = dropped (H3).
-3. **Train:** `train_model.py` → per-symbol + fallback XGBoost, 64/16/20 chronological split, F1-picked threshold (now ignored live).
+2. **Collect:** `collect_training_data.py` (`--from-csv DIR`, MT5 bindings, or `--synthetic`). Walks 15m closes, skips non-killzone times, evaluates via `evaluate_at()` (same windows and eligibility as live), labels by replaying up to 480 1m bars: TP first = 1, SL first = 0, both in one bar = dropped, neither = dropped (H3); dropped outcomes are counted in `<out>.stats.json`. Requires `--out` (Stage 2).
+3. **Train:** `train_model.py` → per-symbol + fallback XGBoost, one global time-sorted 64/16/20 split with an 8h embargo (Stage 2; walk-forward and the other Stage 3 checks are still open), F1-picked threshold (now ignored live).
 4. **Serve:** server loads packs; only `VALIDATED` packs may score; threshold = config 0.65.
 
 **Current data/model status:** the only dataset is synthetic. The committed metric JSONs show precision/recall 0 on 5 of 7 symbols (models predicting SL for everything). Local `.pkl` packs were trained on 60/60/30 windows (pre-Stage-1) and on synthetic data. They are **not valid** for the current 100-bar features and must never be marked VALIDATED.
@@ -132,6 +132,8 @@ Audit notes on definitions (owner decisions pending, not changed): OB = highest-
 | Phase 1 audit | Done (`handoff/stage1/GRIM_PHASE1_AUDIT.md`) |
 | Stage 1 code | Done; branch `stage1-handoff`, commits `8532336` + `7cb83e5` |
 | Stage 1 sandbox tests | 130 passed, 0 failed, 4 skipped (skips need local `.pkl`) |
+| Stage 2 data-pipeline fixes | Code done; branch `stage2-data-pipeline-fixes`, commit `a41cba9` (pushed, not merged, PR not opened). Collector `--out`/`--overwrite`/protected file, load-time validation, no `fillna`, global split + 8h embargo |
+| Stage 2 tests | 197 passed, 0 failed, 4 skipped (same `.pkl` skips) |
 | Stage 1 owner decisions | All 8 confirmed (see `STAGE1_RECOVERY_REPORT.md` §2) |
 | **Stage 1 sign-off** | **Pending V1–V4** on the owner's Windows machine: EA compile, real XGBoost load/predict, 4 local tests, EA↔server HOLD-only integration (`handoff/stage1/GRIM_STAGE1_VERIFICATION_CHECKLIST.md`) |
 | Merge to main | **Not done, not approved** |
@@ -184,7 +186,7 @@ Commit hashes will differ from `8532336`/`7cb83e5`, but the content is identical
 ```bash
 python -m venv .venv && . .venv/bin/activate      # Windows: .venv\Scripts\activate
 pip install -r grim_hybrid/requirements.txt pytest  # pins scikit-learn 1.9.0, xgboost 3.2.0
-cd grim_hybrid && python -m pytest tests -rs -q     # expect 130 passed + 4 skipped, or 134 passed with your .pkl packs
+cd grim_hybrid && python -m pytest tests -rs -q     # Stage 2 branch: expect 197 passed + 4 skipped, or 201 passed with your .pkl packs
 ```
 Run pytest from `grim_hybrid/`, not `backend/` (that `pytest.ini` needs pytest-xdist).
 

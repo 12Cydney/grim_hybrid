@@ -174,19 +174,28 @@ This is where you gather what the AI learns from.
    several years of history. This forces MT5 to download the bars.
 3. Run:
    ```bash
-   python collector/collect_training_data.py --years 3
+   python collector/collect_training_data.py --years 3 --out data/training/real_2026-12-05.csv
    ```
+   `--out` is required. Pick a new file name per run. An existing file is
+   only replaced with `--overwrite`, and `data/training/training_data.csv`
+   (the synthetic smoke file) is always refused.
 4. Watch the log — you'll see per-symbol progress like:
    ```
    === XAUUSD (XAUUSD) ===
      XAUUSD scanned=500 setups=42 TP=18 SL=24
      XAUUSD: 428 samples (TP=196 SL=232 WR=45.8%)
    ```
-5. When it finishes, you'll have `data/training/training_data.csv`.
+5. When it finishes, you'll have your `--out` CSV plus a
+   `<out>.stats.json` sidecar with per-symbol counts (TP, SL, and the
+   timeout / ambiguous outcomes that were counted but not labelled).
+   The CSV is written atomically, so a crash never leaves a partial file.
+
+   Exit codes: `0` ok, `1` no samples / missing history CSV,
+   `2` refused output path or failed validation.
 
 **Option B: Synthetic data (for testing only, no MT5 needed):**
 ```bash
-python collector/collect_training_data.py --synthetic
+python collector/collect_training_data.py --synthetic --out data/training/synthetic_smoke.csv
 ```
 This produces working models but they can't predict anything real. Only
 useful to verify the pipeline compiles and runs end-to-end.
@@ -194,17 +203,38 @@ useful to verify the pipeline compiles and runs end-to-end.
 **Options you can pass:**
 - `--symbols XAUUSD NAS100` — restrict to specific symbols
 - `--years 5` — how much history to fetch (default 2)
-- `--out path/to/other.csv` — override output path
+- `--out path/to/run.csv` — output path (**required**)
+- `--overwrite` — allow replacing an existing `--out` file (never the
+  protected `data/training/training_data.csv`)
+- `--from-csv FOLDER` — read `history_dump.mq5` CSVs instead of the MT5
+  Python bindings. Each file is validated on load (symbol, columns,
+  numeric values, timestamp range and bar alignment, duplicates, order,
+  OHLC consistency); any problem stops the run with a list of the
+  offending rows. Nothing is repaired or dropped silently.
 
 ### Step 3 — Train the models (1–5 min)
 
 ```bash
-python trainer/train_model.py
+python trainer/train_model.py data/training/real_2026-12-05.csv
 ```
+
+Always pass the CSV explicitly; with no argument the trainer falls back
+to the config path, which is the synthetic smoke file.
+
+What the trainer does with the data:
+- Validates the CSV first (required columns, symbols present in config,
+  no duplicate `(symbol, timestamp)`, `outcome` only 0/1, no missing or
+  non-finite feature values). Problems stop training with a
+  `DataValidationError` listing columns and rows - there is no zero-fill.
+- Sorts by timestamp and makes **one** time split across all symbols
+  (64% train / 16% validation / 20% test) with an **8-hour embargo**
+  before the validation and test boundaries (the 480-bar label window),
+  so no label overlaps the next period. Every per-symbol model and the
+  fallback model use the same boundaries.
 
 Expected output:
 ```
-Loaded 4730 rows from data/training/training_data.csv
+Loaded 4730 rows from data/training/real_2026-12-05.csv
 --- Training XAUUSD (537 samples, 73 features) ---
 XAUUSD | acc=0.612 prec=0.586 rec=0.541 f1=0.562
 Saved xauusd_model.pkl (+ xauusd_model.json)
@@ -441,8 +471,8 @@ You retrain when:
 
 The cycle:
 ```
-1. python collector/collect_training_data.py --years 3   # regenerate CSV
-2. python trainer/train_model.py                         # retrain all models
+1. python collector/collect_training_data.py --years 3 --out data/training/real_<date>.csv
+2. python trainer/train_model.py data/training/real_<date>.csv
 3. Restart the Python server                             # reloads new .pkls
    (EA stays connected; you'll see "Model: Loaded (7)" refresh)
 ```
@@ -459,7 +489,9 @@ mkdir models/backup_2026-01-20 && cp models/*.pkl models/backup_2026-01-20/
 ### 9.1 What to back up regularly
 - `config.yaml` (your tuning)
 - `models/*.pkl` (your trained models)
-- `data/training/training_data.csv` (in case you want to compare)
+- the training CSVs you collected with `--out` (plus their `.stats.json`)
+- never overwrite `data/training/training_data.csv`; it is a synthetic
+  smoke file and is not evidence
 
 ### 9.2 If a new model performs worse
 - Stop server.
@@ -518,12 +550,12 @@ Order of things to check (most common first):
 - On real data this is much rarer. If it happens:
   - Collect more history (`--years 5`).
   - Lower `min_setup_score` in config before re-collecting → more diverse setups.
-  - Investigate: `python -c "import pandas as pd; d = pd.read_csv('data/training/training_data.csv'); print(d['outcome'].value_counts())"` — if one class is < 20% of samples, you have imbalance.
+  - Investigate: `python -c "import pandas as pd; d = pd.read_csv('data/training/real_<date>.csv'); print(d['outcome'].value_counts())"` (or read the `.stats.json` sidecar) — if one class is < 20% of samples, you have imbalance.
 
 ### "MetaTrader5 not available" when collecting
 - You're not on Windows, or MT5 isn't installed, or the `MetaTrader5`
   package isn't installed.
-- For a smoke run without MT5: `python collector/collect_training_data.py --synthetic`
+- For a smoke run without MT5: `python collector/collect_training_data.py --synthetic --out data/training/synthetic_smoke.csv`
 
 ### Python server crashes on startup
 ```bash
@@ -595,11 +627,11 @@ Two safe options:
 # Sanity check
 python -m pytest tests/ -q
 
-# Regenerate training data
-python collector/collect_training_data.py --years 3
+# Regenerate training data (--out required; never training_data.csv)
+python collector/collect_training_data.py --years 3 --out data/training/real_<date>.csv
 
-# Retrain all models
-python trainer/train_model.py
+# Retrain all models (pass the CSV explicitly)
+python trainer/train_model.py data/training/real_<date>.csv
 
 # Run the server
 python server/silver_bullet_server.py

@@ -55,8 +55,8 @@ pip install MetaTrader5
 
 ```bash
 # 1. Generate synthetic training data + a smoke-trained fallback model
-python grim_hybrid/collector/collect_training_data.py --synthetic
-python grim_hybrid/trainer/train_model.py
+python grim_hybrid/collector/collect_training_data.py --synthetic --out grim_hybrid/data/training/synthetic_smoke.csv
+python grim_hybrid/trainer/train_model.py grim_hybrid/data/training/synthetic_smoke.csv
 
 # 2. Run the server
 python grim_hybrid/server/silver_bullet_server.py
@@ -69,8 +69,8 @@ python -m pytest grim_hybrid/tests -q
 
 ```bash
 # Open MT5 -> log into your broker -> then:
-python grim_hybrid/collector/collect_training_data.py --years 5
-python grim_hybrid/trainer/train_model.py
+python grim_hybrid/collector/collect_training_data.py --years 5 --out grim_hybrid/data/training/real_<date>.csv
+python grim_hybrid/trainer/train_model.py grim_hybrid/data/training/real_<date>.csv
 python grim_hybrid/scripts/check_models.py
 python grim_hybrid/server/silver_bullet_server.py
 ```
@@ -78,6 +78,13 @@ python grim_hybrid/server/silver_bullet_server.py
 Model `.pkl` files are **local artifacts** (git-ignored); only the metrics
 `.json` files are tracked. Don't change `config.yaml` thresholds or engine
 code between collecting and training - if you do, re-collect.
+
+The collector requires `--out`, refuses to replace an existing file without
+`--overwrite`, and always refuses `data/training/training_data.csv` (a
+synthetic smoke file, not evidence). History CSVs and the training CSV are
+validated on load and the run fails closed on any problem. The trainer
+uses one time-sorted split across all symbols (64/16/20) with an 8-hour
+embargo between periods.
 
 Attach `mt5/GrimHybridEA_ZMQ.mq5` to any chart and set `InpServerIP` to
 the machine running the Python server.
