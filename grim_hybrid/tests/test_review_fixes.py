@@ -244,7 +244,8 @@ def test_trainer_threshold_from_validation_and_server_uses_it(tmp_path, config):
     rng = np.random.default_rng(3)
     X = pd.DataFrame(rng.normal(size=(300, 4)), columns=list("abcd"))
     yy = pd.Series((X["a"] + rng.normal(scale=.5, size=300) > 0).astype(int))
-    model, sc, metrics = _train_and_eval(X, yy, list("abcd"), "T")
+    ts = 1_704_067_200 + np.arange(300) * 1800.0     # 30-min decision grid (Stage 2: split is by time)
+    model, sc, metrics = _train_and_eval(X, yy, list("abcd"), "T", timestamps=ts)
     assert 0.5 <= metrics["threshold"] <= 0.95 and metrics["val_samples"] > 0
     _save(model, sc, metrics, list("abcd"), tmp_path, "t_model.pkl")
     pack = joblib.load(tmp_path / "t_model.pkl")
